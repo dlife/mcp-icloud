@@ -129,8 +129,8 @@ def build_server(config: Config, mail: MailClient | None = None, agenda: AgendaC
         msg = client.build_message(to, subject, body, cc, reply_to_uid, folder)
         if not confirm:
             return f"VOORBEELD (niet verstuurd)\nAan: {to}\nCc: {cc}\nOnderwerp: {subject}\n\n{body}\n\nRoep opnieuw aan met confirm=true na akkoord van de gebruiker."
-        client.send(msg)
-        return f"Verstuurd naar {to}."
+        warning = client.send(msg)
+        return warning or f"Verstuurd naar {to}."
 
     @mcp.tool()
     @audited
@@ -190,11 +190,13 @@ def build_server(config: Config, mail: MailClient | None = None, agenda: AgendaC
 
     @mcp.tool()
     @audited
-    def agenda_delete_event(uid: str, calendar: str, confirm: bool = False) -> str:
-        """Verwijder een afspraak via zijn uid (uit agenda_list_events). Vereist confirm=true na akkoord van de gebruiker."""
+    def agenda_delete_event(uid: str, calendar: str, confirm: bool = False, delete_series: bool = False) -> str:
+        """Verwijder een afspraak via uid. Herhalende afspraken: delete_series=true verwijdert de HELE reeks, uitsluitend na uitdrukkelijk akkoord. Eén herhaling wissen wordt niet ondersteund. Vereist confirm=true."""
         if not confirm:
+            if delete_series:
+                return "Niet uitgevoerd: vraag uitdrukkelijk akkoord voor de HELE reeks en roep opnieuw aan met confirm=true en delete_series=true."
             return "Niet uitgevoerd: vraag de gebruiker om akkoord en roep opnieuw aan met confirm=true."
-        agenda.delete_event(uid, calendar)
+        agenda.delete_event(uid, calendar, delete_series=delete_series)
         return "Afspraak verwijderd."
 
     return mcp

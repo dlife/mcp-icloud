@@ -43,6 +43,7 @@ class FakeFastmail:
         self.requests = []  # (methode, url, headers)
         self.calls = []  # JMAP-methodecalls
         self.uploads = []
+        self.filing_result = {"updated": {"new": None}}
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.requests.append((request.method, str(request.url), dict(request.headers)))
@@ -66,6 +67,8 @@ class FakeFastmail:
         for name, args, tag in body["methodCalls"]:
             self.calls.append((name, args))
             out.append([name, self.run(name, args), tag])
+            if name == "EmailSubmission/set":
+                out.append(["Email/set", self.filing_result, tag])
         return httpx.Response(200, json={"methodResponses": out})
 
     def run(self, name, args):
@@ -89,8 +92,10 @@ class FakeFastmail:
                     else:
                         target[sub] = value
             return {"updated": {u: None for u in args["update"]}}
-        if name in ("Email/import", "EmailSubmission/set"):
+        if name == "Email/import":
             return {"created": {"m": {"id": "new"}}}
+        if name == "EmailSubmission/set":
+            return {"created": {"s": {"id": "submitted"}}}
         raise AssertionError(name)
 
 
@@ -216,7 +221,7 @@ def test_move_failure_is_reported(client, fake):
 def test_build_message_reply_and_send(client, fake):
     msg = client.build_message("x@y.be", "Hoi", "Tekst", cc="c@y.be", reply_to_uid="e1")
     assert msg["From"] == "me@fastmail.com" and msg["In-Reply-To"] == "<abc@x.be>"
-    client.send(msg)
+    assert client.send(msg) is None
     sent = message_from_bytes(fake.uploads[0])
     assert sent["Subject"] == "Hoi"
     imp = next(a for n, a in fake.calls if n == "Email/import")
@@ -230,3 +235,52 @@ def test_send_without_recipient_fails(client):
     msg = client.build_message("", "Hoi", "Tekst")
     with pytest.raises(JmapError, match="ontvanger"):
         client.send(msg)
+
+@pytest.mark.parametrize("folder", ["UnknownFolder", "Junk", ""])
+def test_unknown_or_absent_source_preserves_labels(client, fake, folder):
+    original = fake.mails["e2"]["mailboxIds"].copy()
+    with pytest.raises(JmapError):
+        client.move("e2", folder, "Facturen/2026")
+    assert fake.mails["e2"]["mailboxIds"] == original
+    assert not any(name == "Email/set" for name, args in fake.calls)
+
+
+def test_fastmail_post_send_filing_failure_is_not_a_send_failure(client, fake):
+    fake.filing_result = {"notUpdated": {"new": {"type": "forbidden"}}}
+    result = client.send(client.build_message("x@y.be", "Hoi", "Tekst"))
+    assert "Verstuurd" in result and "Niet opnieuw versturen" in result
+    assert sum(name == "EmailSubmission/set" for name, _ in fake.calls) == 1
+
+
+def test_submission_transport_failure_is_uncertain_not_automatically_retried(client, fake):
+    original = client._method_responses
+    calls = []
+    def fail_after_submit(*methods):
+        if any(m[0] == "EmailSubmission/set" for m in methods):
+            calls.append(methods)
+            original(*methods)
+            raise httpx.ReadTimeout("fake")
+        return original(*methods)
+    client._method_responses = fail_after_submit
+    with pytest.raises(JmapError, match="controleer Verzonden"):
+        client.send(client.build_message("x@y.be", "Hoi", "Tekst"))
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("filing", [{"updated": {}}, {"updated": {"wrong": None}}, {"updated": []}, {"notUpdated": "bogus"}])
+def test_filing_not_confirmed_if_imported_message_not_updated(client, fake, filing):
+    fake.filing_result = filing
+    result = client.send(client.build_message("x@y.be", "Hoi", "Tekst"))
+    assert "Verstuurd" in result and "Niet opnieuw versturen" in result
+
+
+def test_malformed_post_mutation_response_keeps_submission_accepted(client, fake):
+    original = client._method_responses
+    def malformed(*methods):
+        result = original(*methods)
+        if any(m[0] == "EmailSubmission/set" for m in methods):
+            result.append(["bogus"])
+        return result
+    client._method_responses = malformed
+    result = client.send(client.build_message("x@y.be", "Hoi", "Tekst"))
+    assert "Verstuurd" in result and "Niet opnieuw versturen" in result

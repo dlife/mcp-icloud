@@ -78,12 +78,14 @@ class FastmailClient:
     def account_id(self) -> str:
         return self.session["accountId"]
 
+    def _method_responses(self, *calls: tuple) -> list:
+        body = {"using": USING, "methodCalls": [[name, {"accountId": self.account_id, **args}, tag] for name, args, tag in calls]}
+        return self._request("POST", self.session["apiUrl"], json=body).json().get("methodResponses", [])
+
     def call(self, *calls: tuple) -> list:
         """Voer JMAP-methodes uit en geef per call de argumenten terug; een fout wordt een JmapError."""
-        body = {"using": USING, "methodCalls": [[name, {"accountId": self.account_id, **args}, tag] for name, args, tag in calls]}
-        data = self._request("POST", self.session["apiUrl"], json=body).json()
         out = []
-        for name, args, _tag in data.get("methodResponses", []):
+        for name, args, _tag in self._method_responses(*calls):
             if name == "error":
                 raise JmapError(f"Fastmail-fout: {args.get('type', 'onbekend')}")
             out.append(args)
@@ -269,19 +271,19 @@ class FastmailClient:
         self._update(uid, {f"keywords/{keyword}": True if value else None})
 
     def _move(self, uid: str, folder: str, target_id: str, extra: dict | None = None) -> None:
-        """Zet de mail in `target_id` en haal hem uit `folder` (of uit alle mappen als die onbekend is)."""
+        """Verwijder alleen het genoemde bronlabel; * is expliciet alle labels."""
         current = self._get(uid, ["mailboxIds"]).get("mailboxIds") or {}
         patch: dict = dict(extra or {})
-        source = None
-        if folder and folder != "*":
-            try:
-                source = self._mailbox_id(folder)
-            except JmapError:
-                source = None
-        if source in current:
-            patch[f"mailboxIds/{source}"] = None
+        if folder == "*":
+            patch.update({f"mailboxIds/{mid}": None for mid in current if mid != target_id})
         else:
-            patch.update({f"mailboxIds/{mid}": None for mid in current})
+            source = self._mailbox_id(folder)
+            if source not in current:
+                raise JmapError("Bericht zit niet in de opgegeven bronmap; niets gewijzigd")
+            if source == target_id and not extra:
+                raise JmapError("Bron- en doelmap zijn hetzelfde")
+            if source != target_id:
+                patch[f"mailboxIds/{source}"] = None
         patch[f"mailboxIds/{target_id}"] = True
         self._update(uid, patch)
 
@@ -340,7 +342,7 @@ class FastmailClient:
         msg.set_content(body)
         return msg
 
-    def send(self, msg: EmailMessage) -> None:
+    def send(self, msg: EmailMessage) -> str | None:
         recipients = [addr for _, addr in getaddresses([msg["To"] or "", msg["Cc"] or ""]) if addr]
         if not recipients:
             raise JmapError("Geen geldige ontvanger")
@@ -349,13 +351,70 @@ class FastmailClient:
         drafts, sent = self._role_id("drafts", boxes), self._role_id("sent", boxes)
         upload_url = self.session["uploadUrl"].replace("{accountId}", quote(self.account_id, safe=""))
         blob = self._request("POST", upload_url, content=msg.as_bytes(), headers={"Content-Type": "message/rfc822"}).json()["blobId"]
-        imported, submitted = self.call(
-            ("Email/import", {"emails": {"m": {"blobId": blob, "mailboxIds": {drafts: True}, "keywords": {"$draft": True, "$seen": True}}}}, "imp"),
-            ("EmailSubmission/set", {
-                "create": {"s": {"identityId": identity["id"], "emailId": "#m",
-                                 "envelope": {"mailFrom": {"email": identity["email"]}, "rcptTo": [{"email": r} for r in recipients]}}},
-                "onSuccessUpdateEmail": {"#s": {"keywords/$draft": None, f"mailboxIds/{drafts}": None, f"mailboxIds/{sent}": True}},
-            }, "sub"),
-        )
-        for result in (imported, submitted):
-            self._check_changes(result)
+        try:
+            responses = self._method_responses(
+                ("Email/import", {"emails": {"m": {"blobId": blob, "mailboxIds": {drafts: True}, "keywords": {"$draft": True, "$seen": True}}}}, "imp"),
+                ("EmailSubmission/set", {
+                    "create": {"s": {"identityId": identity["id"], "emailId": "#m",
+                                     "envelope": {"mailFrom": {"email": identity["email"]}, "rcptTo": [{"email": r} for r in recipients]}}},
+                    "onSuccessUpdateEmail": {"#s": {"keywords/$draft": None, f"mailboxIds/{drafts}": None, f"mailboxIds/{sent}": True}},
+                }, "sub"),
+            )
+        except (httpx.HTTPError, JmapError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            # The mutation may have succeeded before the response was lost.
+            raise JmapError("Verzending niet bevestigd; controleer Verzonden vóór opnieuw versturen") from exc
+        # RFC 8621: onSuccessUpdateEmail adds an Email/set response with the
+        # submission's call id. A filing failure must not look like a send failure.
+        related = {}
+        malformed = not isinstance(responses, list)
+        for response in responses if isinstance(responses, list) else []:
+            if (not isinstance(response, (list, tuple)) or len(response) != 3
+                    or not isinstance(response[0], str) or not isinstance(response[1], dict)
+                    or not isinstance(response[2], str)):
+                malformed = True
+                continue
+            name, args, tag = response
+            if (name, tag) in related:
+                malformed = True
+                continue
+            related[name, tag] = args
+
+        def created(result, creation_id):
+            records = result.get("created") if isinstance(result, dict) else None
+            record = records.get(creation_id) if isinstance(records, dict) else None
+            identifier = record.get("id") if isinstance(record, dict) else None
+            return identifier if isinstance(identifier, str) and identifier else None
+
+        imported = related.get(("Email/import", "imp"))
+        submitted = related.get(("EmailSubmission/set", "sub"))
+        if created(submitted, "s"):
+            # Submission accepted. Never present post-send problems as a retryable failure.
+            warning = "Verstuurd; opslaan in Verzonden niet bevestigd. Niet opnieuw versturen zonder controle."
+            try:
+                imported_id = created(imported, "m")
+                if malformed or not imported_id:
+                    return warning
+                self._check_changes(imported)
+                self._check_changes(submitted)
+                filing = related.get(("Email/set", "sub"))
+                if not filing or ("error", "sub") in related:
+                    return warning
+                self._check_changes(filing)
+                updated = filing.get("updated")
+                if not isinstance(updated, dict) or imported_id not in updated:
+                    return warning
+            except (JmapError, TypeError, AttributeError):
+                return warning
+            return None
+        # A missing or malformed response cannot establish whether the provider accepted mail.
+        if not malformed:
+            try:
+                if submitted:
+                    self._check_changes(submitted)
+                if imported:
+                    self._check_changes(imported)
+            except JmapError as exc:
+                raise JmapError("Verzending geweigerd; controleer Verzonden vóór opnieuw versturen") from exc
+            except (TypeError, AttributeError):
+                pass
+        raise JmapError("Verzending niet bevestigd; controleer Verzonden vóór opnieuw versturen")

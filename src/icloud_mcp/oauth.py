@@ -10,7 +10,7 @@ import os
 import secrets
 import time
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from mcp.server.auth.provider import (
     AccessToken,
@@ -32,6 +32,8 @@ REFRESH_TTL = 30 * 24 * 3600
 CODE_TTL = 300
 PENDING_TTL = 600
 MAX_CLIENTS = 50
+UNAPPROVED_CLIENT_TTL = 3600
+MAX_PENDING = 100
 MAX_FAILS = 5
 LOCKOUT_SECONDS = 300
 
@@ -49,7 +51,7 @@ class OwnerOAuthProvider:
         self.pending: dict[str, tuple[OAuthClientInformationFull, AuthorizationParams, float]] = {}
         self.codes: dict[str, AuthorizationCode] = {}
         self.fails: list[float] = []
-        self.state = {"clients": {}, "access": {}, "refresh": {}}
+        self.state = {"clients": {}, "access": {}, "refresh": {}, "client_registered": {}}
         self._load()
 
     # --- opslag ---
@@ -74,20 +76,43 @@ class OwnerOAuthProvider:
         self.codes = {k: v for k, v in self.codes.items() if v.expires_at > now}
         self.pending = {k: v for k, v in self.pending.items() if v[2] > now}
 
+    def _evict_unapproved(self, *, need_slot: bool = False) -> None:
+        # Legacy registered clients and clients that have received tokens are
+        # preserved. Only new, never-authorized registrations have an entry here.
+        active = {entry[0].client_id for entry in self.pending.values()}
+        active.update(code.client_id for code in self.codes.values())
+        active.update(token["client_id"] for kind in ("access", "refresh") for token in self.state[kind].values())
+        registered = self.state["client_registered"]
+        now = time.time()
+        for client_id, created in sorted(registered.items(), key=lambda item: item[1]):
+            if client_id in active:
+                continue
+            if now - created >= UNAPPROVED_CLIENT_TTL or (need_slot and len(self.state["clients"]) >= MAX_CLIENTS):
+                self.state["clients"].pop(client_id, None)
+                registered.pop(client_id, None)
+
     # --- clients ---
     async def get_client(self, client_id: str) -> OAuthClientInformationFull | None:
         data = self.state["clients"].get(client_id)
         return OAuthClientInformationFull.model_validate(data) if data else None
 
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
+        self._prune()
+        self._evict_unapproved(need_slot=True)
+        client_id = client_info.client_id
+        if client_id in self.state["clients"]:
+            raise ValueError("Client al geregistreerd")
         if len(self.state["clients"]) >= MAX_CLIENTS:
-            raise ValueError("Te veel geregistreerde clients")
-        self.state["clients"][client_info.client_id] = client_info.model_dump(mode="json")
+            raise ValueError("Te veel actieve of goedgekeurde clients")
+        self.state["clients"][client_id] = client_info.model_dump(mode="json")
+        self.state["client_registered"][client_id] = time.time()
         self._save()
 
     # --- autorisatie ---
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
         self._prune()
+        if len(self.pending) + len(self.codes) >= MAX_PENDING:
+            raise AuthorizeError("temporarily_unavailable", "Te veel lopende aanvragen; probeer later opnieuw")
         req_id = secrets.token_urlsafe(24)
         self.pending[req_id] = (client, params, time.time() + PENDING_TTL)
         return f"{self.public_url}/login?req={req_id}"
@@ -101,6 +126,8 @@ class OwnerOAuthProvider:
         ok = hmac.compare_digest(password.encode(), self.owner_password.encode())
         if not ok:
             self.fails.append(time.time())
+        else:
+            self.fails.clear()
         return ok
 
     def issue_code(self, req_id: str) -> str | None:
@@ -128,13 +155,19 @@ class OwnerOAuthProvider:
         return None
 
     async def exchange_authorization_code(self, client: OAuthClientInformationFull, authorization_code: AuthorizationCode) -> OAuthToken:
-        self.codes.pop(authorization_code.code, None)
-        return self._issue_tokens(client.client_id, authorization_code.scopes, authorization_code.resource)
+        # No await between lookup, validation, consumption, and issuance:
+        # reusing a stale object loaded by a parallel request cannot mint tokens.
+        code = self.codes.get(authorization_code.code)
+        if not code or code.client_id != client.client_id or code.expires_at <= time.time():
+            raise TokenError("invalid_grant", "Autorisatiecode ongeldig of reeds gebruikt")
+        self.codes.pop(code.code)
+        return self._issue_tokens(client.client_id, code.scopes, code.resource)
 
     def _issue_tokens(self, client_id: str, scopes: list[str], resource: str | None) -> OAuthToken:
         self._prune()
         now = int(time.time())
         access, refresh = secrets.token_urlsafe(32), secrets.token_urlsafe(32)
+        self.state["client_registered"].pop(client_id, None)
         self.state["access"][_hash(access)] = {"client_id": client_id, "scopes": scopes, "expires_at": now + ACCESS_TTL, "resource": resource}
         self.state["refresh"][_hash(refresh)] = {"client_id": client_id, "scopes": scopes, "expires_at": now + REFRESH_TTL, "resource": resource}
         self._save()
@@ -148,10 +181,14 @@ class OwnerOAuthProvider:
         return None
 
     async def exchange_refresh_token(self, client: OAuthClientInformationFull, refresh_token: RefreshToken, scopes: list[str]) -> OAuthToken:
-        if scopes and not set(scopes) <= set(refresh_token.scopes):
+        key = _hash(refresh_token.token)
+        data = self.state["refresh"].get(key)
+        if not data or data["client_id"] != client.client_id or data["expires_at"] <= time.time():
+            raise TokenError("invalid_grant", "Refresh-token ongeldig of reeds gebruikt")
+        if scopes and not set(scopes) <= set(data["scopes"]):
             raise TokenError("invalid_scope")
-        self.state["refresh"].pop(_hash(refresh_token.token), None)
-        return self._issue_tokens(client.client_id, scopes or refresh_token.scopes, refresh_token.resource)
+        self.state["refresh"].pop(key)
+        return self._issue_tokens(client.client_id, scopes or data["scopes"], data.get("resource"))
 
     async def load_access_token(self, token: str) -> AccessToken | None:
         if self.static_token and hmac.compare_digest(token.encode(), self.static_token.encode()):
@@ -170,7 +207,7 @@ class OwnerOAuthProvider:
 LOGIN_PAGE = """<!doctype html><html lang="nl"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>iCloud koppelen</title>
 <style>body{{font:16px system-ui;max-width:24rem;margin:15vh auto;padding:0 1rem}}input,button{{font:inherit;padding:.6rem;width:100%;box-sizing:border-box;margin-top:.6rem}}.e{{color:#b00}}</style>
-<h1>iCloud koppelen</h1><p>Geef <b>{client}</b> toegang tot je iCloud-mail en bestanden?</p>{error}
+<h1>iCloud koppelen</h1><p>Geef <b>{client}</b> toegang tot je mail en agenda? Controleer de ontvangende host: <b>{host}</b>.</p>{error}
 <form method="post"><input type="hidden" name="req" value="{req}"><input type="password" name="password" placeholder="Wachtwoord" autofocus required>
 <button>Toegang geven</button></form></html>"""
 
@@ -182,7 +219,8 @@ def login_routes(provider: OwnerOAuthProvider):
             return HTMLResponse("Deze aanvraag is verlopen. Start de koppeling opnieuw vanuit Claude.", status_code=400)
         name = html.escape(entry[0].client_name or "Een app")
         msg = f'<p class="e">{html.escape(error)}</p>' if error else ""
-        return HTMLResponse(LOGIN_PAGE.format(client=name, error=msg, req=html.escape(req_id)), status_code=status, headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
+        host = html.escape(urlparse(str(entry[1].redirect_uri)).hostname or "(geen host)")
+        return HTMLResponse(LOGIN_PAGE.format(client=name, host=host, error=msg, req=html.escape(req_id)), status_code=status, headers={"Cache-Control": "no-store", "X-Frame-Options": "DENY"})
 
     async def get_login(request: Request) -> Response:
         return page(request.query_params.get("req", ""))
@@ -190,6 +228,10 @@ def login_routes(provider: OwnerOAuthProvider):
     async def post_login(request: Request) -> Response:
         form = {k: v[0] for k, v in parse_qs((await request.body()).decode()).items()}
         req_id, password = form.get("req", ""), form.get("password", "")
+        entry = provider.pending.get(req_id)
+        if not entry or entry[2] <= time.time():
+            # Bogus or expired requests must not consume the owner's lockout budget.
+            return page(req_id)
         if provider.locked_out():
             return page(req_id, "Te veel pogingen. Probeer het over een paar minuten opnieuw.", 429)
         if not provider.check_password(password):

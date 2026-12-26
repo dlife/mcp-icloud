@@ -86,3 +86,10 @@ Terugzetten: pak het archief uit, zet `env` terug als `.env` en pak `oauth-data.
 
 ## Ontwikkelen
 `pip install -e '.[dev]' && pytest`
+
+
+### Veilige wijzigingen
+- IMAP/SMTP verifiëren TLS-certificaten. Verplaatsen gebruikt UID MOVE of (niet bij Gmail) UIDPLUS; ontbreekt een veilige methode, dan wordt de actie geweigerd. In Gmail Alle e-mail wordt alleen het doellabel toegevoegd.
+- Eén IMAP-actie accepteert precies één bericht-UID. Een opgegeven Fastmail-bronmap moet werkelijk bij het bericht horen; de expliciete keuze `*` verwijdert alle bronlabels bij verplaatsen. Bij een onzekere/partiële verzending: controleer Verzonden, herhaal niet blind.
+- Herhalende afspraken worden nooit via een gewone delete verwijderd. Verwijderen van de **hele reeks** vereist `delete_series=true` én `confirm=true` na uitdrukkelijk akkoord. Eén herhaling wissen wordt niet ondersteund.
+- Beheer de OAuth-dienst als single-process. Oude goedgekeurde clients blijven geldig; nieuwe, nooit goedgekeurde registraties kunnen vervallen of plaatsmaken voor een nieuwe registratie. Controleer de ontvangende host op het inlogscherm.

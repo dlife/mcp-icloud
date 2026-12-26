@@ -27,6 +27,9 @@ def make_component(uid, summary, start, end=None, location=""):
 class FakeObj:
     def __init__(self, comp):
         self.icalendar_component = comp
+        cal = ICal()
+        cal.add_component(comp)
+        self.data = cal.to_ical().decode()
         self.deleted = False
 
     def delete(self):
@@ -124,3 +127,56 @@ def test_create_and_delete(setup):
     assert len(work.saved) == 1 and "Lunch" in work.saved[0]
     client.delete_event("b", "Werk")
     assert work.objs[0].deleted is True
+
+def test_recurrence_requires_explicit_series_opt_in(setup):
+    client, work = setup
+    comp = make_component("recurring", "Herhaling", datetime(2026, 10, 29, 14, tzinfo=BRU))
+    comp.add("rrule", {"freq": "weekly"})
+    obj = FakeObj(comp)
+    work.objs.append(obj)
+    with pytest.raises(RuntimeError, match="HELE reeks"):
+        client.delete_event("recurring", "Werk")
+    assert not obj.deleted
+    client.delete_event("recurring", "Werk", delete_series=True)
+    assert obj.deleted
+
+
+@pytest.mark.parametrize("start,end,all_day", [
+    ("2026-11-03", "2026-11-02", True),
+    ("2026-11-03T14:00", "2026-11-03T14:00", False),
+    ("2026-11-03T14:00", "2026-11-03T13:00", False),
+])
+def test_bad_event_intervals(setup, start, end, all_day):
+    client, work = setup
+    with pytest.raises(ValueError):
+        client.create_event("Werk", summary="Invalid", start=start, end=end, all_day=all_day)
+    assert not work.saved
+
+
+def test_bad_search_interval(setup):
+    client, work = setup
+    with pytest.raises(ValueError):
+        client.list_events("2026-11-03", "2026-11-01")
+    assert not hasattr(work, "last_search")
+
+
+def test_exception_only_resource_is_recurring(setup):
+    client, work = setup
+    comp = make_component("exception", "Herhaling", datetime(2026, 10, 29, 14, tzinfo=BRU))
+    comp.add("recurrence-id", datetime(2026, 10, 29, 14, tzinfo=BRU))
+    obj = FakeObj(comp)
+    work.objs.append(obj)
+    with pytest.raises(RuntimeError):
+        client.delete_event("exception", "Werk")
+    assert not obj.deleted
+
+
+def test_resource_with_unrelated_uid_not_deleted(setup):
+    client, work = setup
+    obj = work.objs[0]
+    cal = ICal.from_ical(obj.data)
+    cal.add_component(make_component("unrelated", "Other", datetime(2026, 10, 29, 14, tzinfo=BRU)))
+    obj.data = cal.to_ical().decode()
+    with pytest.raises(RuntimeError, match="niet eenduidig"):
+        client.delete_event("b", "Werk", delete_series=True)
+    assert not obj.deleted

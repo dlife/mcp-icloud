@@ -18,7 +18,7 @@ class AgendaClient:
         self.tz = ZoneInfo(config.timezone)
 
     def _principal(self):
-        client = caldav.DAVClient(url=self.config.caldav_url, username=self.config.apple_id, password=self.config.app_password)
+        client = caldav.DAVClient(url=self.config.caldav_url, username=self.config.apple_id, password=self.config.app_password, timeout=30)
         return client.principal()
 
     def _calendars(self, only_events: bool = True):
@@ -47,6 +47,8 @@ class AgendaClient:
 
     def list_events(self, start: str, end: str, calendar: str = "") -> list[dict]:
         begin, finish = self.parse(start), self.parse(end, end_of_day=True)
+        if finish <= begin:
+            raise ValueError("Einde moet na begin liggen")
         calendars = [self._find(calendar)] if calendar else self._calendars()
         events = []
         for cal in calendars:
@@ -67,6 +69,8 @@ class AgendaClient:
             "start": start.isoformat(),
             "end": end.isoformat(),
             "all_day": all_day,
+            "recurring": any(comp.get(key) is not None for key in ("rrule", "rdate", "recurrence-id", "exdate")),
+            "recurrence_id": comp.get("recurrence-id").dt.isoformat() if comp.get("recurrence-id") else "",
             "location": str(comp.get("location", "")),
             "description": str(comp.get("description", ""))[:2000],
         }
@@ -81,12 +85,17 @@ class AgendaClient:
         if all_day:
             first = self.parse(start).date()
             last = self.parse(end).date() if end else first
+            if last < first:
+                raise ValueError("Einde moet op of na begin liggen")
             event.add("dtstart", first)
             event.add("dtend", last + timedelta(days=1))
         else:
             begin = self.parse(start)
+            finish = self.parse(end) if end else begin + timedelta(hours=1)
+            if finish <= begin:
+                raise ValueError("Einde moet na begin liggen")
             event.add("dtstart", begin)
-            event.add("dtend", self.parse(end) if end else begin + timedelta(hours=1))
+            event.add("dtend", finish)
         if location:
             event.add("location", location)
         if description:
@@ -102,5 +111,18 @@ class AgendaClient:
         self._find(calendar).save_event(ical)
         return uid
 
-    def delete_event(self, uid: str, calendar: str) -> None:
-        self._find(calendar).event_by_uid(uid).delete()
+    def delete_event(self, uid: str, calendar: str, delete_series: bool = False) -> None:
+        event = self._find(calendar).event_by_uid(uid)
+        # Inspect the complete stored iCalendar resource, not the expanded occurrence
+        # returned by list_events. Every VEVENT (including exceptions) matters.
+        if not event.data:
+            raise RuntimeError("Geen volledige afspraak gevonden; niets verwijderd")
+        components = ICal.from_ical(event.data).walk("VEVENT")
+        if not components or any(str(comp.get("uid", "")) != uid for comp in components):
+            raise RuntimeError("Afspraak-ID niet eenduidig; niets verwijderd")
+        recurring = len(components) > 1 or any(
+            comp.get(key) is not None for comp in components
+            for key in ("rrule", "rdate", "recurrence-id", "exdate"))
+        if recurring and not delete_series:
+            raise RuntimeError("Herhalende afspraak: niets verwijderd. Eén herhaling wissen wordt niet ondersteund; vraag afzonderlijk akkoord voor de HELE reeks.")
+        event.delete()

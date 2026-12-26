@@ -214,8 +214,8 @@ class FakeAgenda:
     def create_event(self, calendar, **fields):
         self.created.append((calendar, fields))
 
-    def delete_event(self, uid, calendar):
-        self.deleted.append((uid, calendar))
+    def delete_event(self, uid, calendar, delete_series=False):
+        self.deleted.append((uid, calendar, delete_series))
 
     def list_calendars(self):
         return [{"name": "Werk", "url": "x"}]
@@ -234,7 +234,9 @@ def test_agenda_writes_need_confirmation(tmp_path):
         rpc(c, "tools/call", {"name": "agenda_delete_event", "arguments": {"uid": "u", "calendar": "Werk"}}, id=4)
         assert fake_agenda.deleted == []
         rpc(c, "tools/call", {"name": "agenda_delete_event", "arguments": {"uid": "u", "calendar": "Werk", "confirm": True}}, id=5)
-        assert fake_agenda.deleted == [("u", "Werk")]
+        assert fake_agenda.deleted == [("u", "Werk", False)]
+        rpc(c, "tools/call", {"name": "agenda_delete_event", "arguments": {"uid": "r", "calendar": "Werk", "confirm": True, "delete_series": True}}, id=6)
+        assert fake_agenda.deleted[-1] == ("r", "Werk", True)
 
 
 def test_audit_log_never_contains_arguments(client, caplog):
